@@ -715,7 +715,7 @@
 
     function getDetectorOptions() {
       return new faceapi.TinyFaceDetectorOptions({
-        inputSize: 416,
+        inputSize: 320,
         scoreThreshold: 0.60
       });
     }
@@ -914,13 +914,13 @@
       return l2NormalizeVec(descriptor);
     }
 
-    async function captureMedianEmbedding(samples = 5, delayMs = 220) {
+    async function captureMedianEmbedding(samples = 3, delayMs = 90) {
       stopBackgroundTracking();
       try {
         const vectors = [];
         for (let i = 0; i < samples; i++) {
           setTelemetry('scan', `CAPTURING ${i + 1}/${samples}`);
-          say(`Capturing frame ${i + 1}/${samples}… keep your face centered and hold still`);
+          say(`Quick scan ${i + 1}/${samples}… keep your face centered and still`);
           const vec = await captureSingleQualityEmbedding();
           vectors.push(vec);
           if (i < samples - 1) await sleep(delayMs);
@@ -1220,7 +1220,7 @@
           throw new Error('No enrolled personnel found in cloud directory.');
         }
 
-        const probe = await captureMedianEmbedding(5, 220);
+        const probe = await captureMedianEmbedding(3, 90);
         const matchResult = findBestMatchWithRunnerUpGuard(probe);
 
         if (!matchResult.match) {
@@ -1280,7 +1280,7 @@
       setStatusBadge('active');
 
       try {
-        const newVector = await captureMedianEmbedding(5, 220);
+        const newVector = await captureMedianEmbedding(3, 90);
 
         const { data: existingRows, error: fetchErr } = await supabaseClient
           .from('enrolled_personnel')
