@@ -417,6 +417,10 @@
         .replace(/"/g, '&quot;');
     }
 
+    function getPersonDisplayName(record) {
+      return (record?.full_name || record?.name || 'Unknown').trim();
+    }
+
     function say(msg, mode = '') {
       banner.textContent = msg;
       banner.className = 'absolute bottom-0 inset-x-0 z-20 py-2.5 px-4 text-center text-xs sm:text-sm font-semibold backdrop-blur-md border-t border-white/10 transition-colors duration-300 ';
@@ -715,8 +719,8 @@
 
     function getDetectorOptions() {
       return new faceapi.TinyFaceDetectorOptions({
-        inputSize: 320,
-        scoreThreshold: 0.60
+        inputSize: 224,
+        scoreThreshold: 0.55
       });
     }
 
@@ -886,41 +890,30 @@
       }
 
       const box = result.detection.box;
-      const detectionScore = Number(result.detection.score) || 0;
-      if (detectionScore < 0.65) {
-        drawCornerBrackets(box, false, 'HOLD STILL');
-        throw new Error('Face detection confidence is low. Improve lighting and hold still.');
-      }
-
       const minDim = Math.min(video.videoWidth, video.videoHeight);
       const faceSizeRatio = Math.min(box.width, box.height) / minDim;
-      if (faceSizeRatio < 0.20) {
+      if (faceSizeRatio < 0.18) {
         drawCornerBrackets(box, false, 'MOVE CLOSER');
         throw new Error('Face too far. Move closer to the camera.');
       }
 
       const symRatio = computePoseSymmetryRatio(result.landmarks);
-      if (symRatio > 0.28) {
+      if (symRatio > 0.24) {
         drawCornerBrackets(box, false, 'LOOK STRAIGHT');
         throw new Error('Look straight at the camera for accurate matching.');
       }
 
-      const descriptor = Array.from(result.descriptor, Number);
-      if (descriptor.length !== 128 || descriptor.some(v => !Number.isFinite(v))) {
-        throw new Error('Face descriptor is invalid. Please scan again.');
-      }
-
-      drawCornerBrackets(box, true, `CAPTURED ${(detectionScore * 100).toFixed(0)}%`);
-      return l2NormalizeVec(descriptor);
+      drawCornerBrackets(box, true, `CAPTURED ${(result.detection.score * 100).toFixed(0)}%`);
+      return l2NormalizeVec(Array.from(result.descriptor));
     }
 
-    async function captureMedianEmbedding(samples = 3, delayMs = 90) {
+    async function captureMedianEmbedding(samples = 3, delayMs = 160) {
       stopBackgroundTracking();
       try {
         const vectors = [];
         for (let i = 0; i < samples; i++) {
           setTelemetry('scan', `CAPTURING ${i + 1}/${samples}`);
-          say(`Quick scan ${i + 1}/${samples}… keep your face centered and still`);
+          say(`Capturing biometric frame ${i + 1} of ${samples}… hold still`);
           const vec = await captureSingleQualityEmbedding();
           vectors.push(vec);
           if (i < samples - 1) await sleep(delayMs);
@@ -931,14 +924,21 @@
       }
     }
 
-    /* Multi-Sample Extraction & Runner-Up Guard (reads embedding or signature) */
+    /* Multi-Sample Extraction & Runner-Up Guard (handles embedding/signature arrays, strings, or {primary} objects) */
     function extractUserEmbeddings(user) {
-      let raw = user.embedding ?? user.signature;
+      let raw = (Array.isArray(user.embedding) && user.embedding.length)
+        ? user.embedding
+        : (user.signature ?? user.embedding);
+
       if (typeof raw === 'string') {
         try { raw = JSON.parse(raw); } catch (e) { return []; }
       }
+      if (raw && !Array.isArray(raw) && typeof raw === 'object') {
+        if (Array.isArray(raw.samples)) raw = raw.samples;
+        else if (Array.isArray(raw.primary)) raw = [raw.primary];
+      }
       if (!Array.isArray(raw) || raw.length === 0) return [];
-      if (typeof raw[0] === 'number') {
+      if (typeof raw[0] === 'number' && raw.length === 128) {
         return [l2NormalizeVec(raw)];
       }
       if (Array.isArray(raw[0])) {
@@ -971,6 +971,7 @@
 
       const best = ranked[0];
       const runnerUp = ranked[1] || null;
+      const bestName = getPersonDisplayName(best.user);
 
       if (best.distance > threshold) {
         return {
@@ -981,9 +982,10 @@
       }
 
       if (runnerUp && (runnerUp.distance - best.distance) < RUNNER_UP_MARGIN) {
+        const runnerName = getPersonDisplayName(runnerUp.user);
         return {
           match: false,
-          reason: `Ambiguous match between ${best.user.full_name} and ${runnerUp.user.full_name}. Re-scan in better lighting.`,
+          reason: `Ambiguous match between ${bestName} and ${runnerName}. Re-scan in better lighting.`,
           distance: best.distance
         };
       }
@@ -1009,8 +1011,8 @@
 
       const { data, error } = await supabaseClient
         .from('enrolled_personnel')
-        .select('id, full_name, id_number, shift, default_shift, embedding, signature')
-        .order('full_name', { ascending: true });
+        .select('id, name, full_name, id_number, shift, default_shift, embedding, signature')
+        .order('id', { ascending: false });
 
       if (error) {
         listEl.innerHTML = `<li class="py-2.5 text-center text-xs text-rose-400">${escapeHtml(error.message)}</li>`;
@@ -1024,17 +1026,18 @@
       }
 
       listEl.innerHTML = enrolledUsers.map(u => {
+        const displayName = getPersonDisplayName(u);
         const sampleCount = extractUserEmbeddings(u).length;
         const shiftLabel = u.shift || u.default_shift || 'Day Shift';
         return `
           <li class="py-2.5 flex items-center justify-between gap-2 text-xs">
             <div class="min-w-0">
-              <p class="font-semibold text-white truncate">${escapeHtml(u.full_name)}</p>
+              <p class="font-semibold text-white truncate">${escapeHtml(displayName)}</p>
               <p class="text-[10px] text-[#64748b] font-mono">
                 ${escapeHtml(u.id_number)} • ${escapeHtml(shiftLabel)} • ${sampleCount}/${MAX_SAMPLES_PER_USER} samples
               </p>
             </div>
-            <button type="button" data-remove-id="${escapeHtml(u.id)}" data-remove-name="${escapeHtml(u.full_name)}"
+            <button type="button" data-remove-id="${escapeHtml(u.id)}" data-remove-name="${escapeHtml(displayName)}"
                     class="btn-remove-person px-2.5 py-1 rounded-lg bg-rose-950/60 hover:bg-rose-800/80 border border-rose-500/30 text-rose-300 hover:text-white text-[10px] font-semibold shrink-0 transition-colors">
               Remove
             </button>
@@ -1072,7 +1075,7 @@
 
       const { data, error } = await supabaseClient
         .from('attendance_logs')
-        .select('id, full_name, id_number, event_type, shift, similarity, distance, created_at')
+        .select('id, name, full_name, id_number, event_type, shift, similarity, distance, created_at')
         .order('created_at', { ascending: false })
         .limit(30);
 
@@ -1087,6 +1090,7 @@
       }
 
       logsEl.innerHTML = data.map(row => {
+        const displayName = getPersonDisplayName(row);
         const dt = row.created_at ? new Date(row.created_at) : null;
         const timeStr = dt
           ? dt.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
@@ -1102,7 +1106,7 @@
           <div class="p-2 rounded-lg bg-[#0a0c10] border border-[#1f293d] flex items-center justify-between gap-2">
             <div class="min-w-0">
               <p class="font-medium text-white truncate">
-                ${escapeHtml(row.full_name)}
+                ${escapeHtml(displayName)}
                 <span class="text-[10px] text-[#64748b] font-mono">(${escapeHtml(row.id_number)})</span>
               </p>
               <p class="text-[10px] text-[#64748b]">${escapeHtml(row.shift)} • ${simLabel}</p>
@@ -1220,19 +1224,21 @@
           throw new Error('No enrolled personnel found in cloud directory.');
         }
 
-        const probe = await captureMedianEmbedding(3, 90);
+        const probe = await captureMedianEmbedding(3, 150);
         const matchResult = findBestMatchWithRunnerUpGuard(probe);
 
         if (!matchResult.match) {
           throw new Error(matchResult.reason || 'Face verification failed.');
         }
 
+        const displayName = getPersonDisplayName(matchResult.user);
         const shift = $('verify-shift').value;
         const timestamp = new Date().toISOString();
 
         if (supabaseClient) {
           const { error } = await supabaseClient.from('attendance_logs').insert({
-            full_name: matchResult.user.full_name,
+            name: displayName,
+            full_name: displayName,
             id_number: matchResult.user.id_number,
             event_type: eventType,
             shift,
@@ -1246,7 +1252,7 @@
 
         setStatusBadge('success');
         setTelemetry('ok', 'VERIFIED');
-        say(`${eventType} verified: ${matchResult.user.full_name} (${matchResult.similarity}% similarity • ${shift})`, 'ok');
+        say(`${eventType} verified: ${displayName} (${matchResult.similarity}% similarity • ${shift})`, 'ok');
       } catch (err) {
         setStatusBadge('failed');
         setTelemetry('bad', 'VERIFY FAILED');
@@ -1280,11 +1286,11 @@
       setStatusBadge('active');
 
       try {
-        const newVector = await captureMedianEmbedding(3, 90);
+        const newVector = await captureMedianEmbedding(3, 160);
 
         const { data: existingRows, error: fetchErr } = await supabaseClient
           .from('enrolled_personnel')
-          .select('id, full_name, id_number, embedding, signature')
+          .select('id, name, full_name, id_number, embedding, signature')
           .eq('id_number', idNumber)
           .limit(1);
 
@@ -1298,11 +1304,12 @@
           const { error: updErr } = await supabaseClient
             .from('enrolled_personnel')
             .update({
+              name: fullName,
               full_name: fullName,
               shift: defaultShift,
               default_shift: defaultShift,
               embedding: updatedSamples,
-              signature: JSON.stringify(updatedSamples)
+              signature: updatedSamples
             })
             .eq('id', existing.id);
 
@@ -1313,12 +1320,13 @@
           const { error: insErr } = await supabaseClient
             .from('enrolled_personnel')
             .insert({
+              name: fullName,
               full_name: fullName,
               id_number: idNumber,
               shift: defaultShift,
               default_shift: defaultShift,
               embedding: initialSamples,
-              signature: JSON.stringify(initialSamples)
+              signature: initialSamples
             });
 
           if (insErr) throw insErr;
