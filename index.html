@@ -715,8 +715,8 @@
 
     function getDetectorOptions() {
       return new faceapi.TinyFaceDetectorOptions({
-        inputSize: 224,
-        scoreThreshold: 0.55
+        inputSize: 416,
+        scoreThreshold: 0.60
       });
     }
 
@@ -886,30 +886,41 @@
       }
 
       const box = result.detection.box;
+      const detectionScore = Number(result.detection.score) || 0;
+      if (detectionScore < 0.65) {
+        drawCornerBrackets(box, false, 'HOLD STILL');
+        throw new Error('Face detection confidence is low. Improve lighting and hold still.');
+      }
+
       const minDim = Math.min(video.videoWidth, video.videoHeight);
       const faceSizeRatio = Math.min(box.width, box.height) / minDim;
-      if (faceSizeRatio < 0.18) {
+      if (faceSizeRatio < 0.20) {
         drawCornerBrackets(box, false, 'MOVE CLOSER');
         throw new Error('Face too far. Move closer to the camera.');
       }
 
       const symRatio = computePoseSymmetryRatio(result.landmarks);
-      if (symRatio > 0.24) {
+      if (symRatio > 0.28) {
         drawCornerBrackets(box, false, 'LOOK STRAIGHT');
         throw new Error('Look straight at the camera for accurate matching.');
       }
 
-      drawCornerBrackets(box, true, `CAPTURED ${(result.detection.score * 100).toFixed(0)}%`);
-      return l2NormalizeVec(Array.from(result.descriptor));
+      const descriptor = Array.from(result.descriptor, Number);
+      if (descriptor.length !== 128 || descriptor.some(v => !Number.isFinite(v))) {
+        throw new Error('Face descriptor is invalid. Please scan again.');
+      }
+
+      drawCornerBrackets(box, true, `CAPTURED ${(detectionScore * 100).toFixed(0)}%`);
+      return l2NormalizeVec(descriptor);
     }
 
-    async function captureMedianEmbedding(samples = 3, delayMs = 160) {
+    async function captureMedianEmbedding(samples = 5, delayMs = 220) {
       stopBackgroundTracking();
       try {
         const vectors = [];
         for (let i = 0; i < samples; i++) {
           setTelemetry('scan', `CAPTURING ${i + 1}/${samples}`);
-          say(`Capturing biometric frame ${i + 1} of ${samples}… hold still`);
+          say(`Capturing frame ${i + 1}/${samples}… keep your face centered and hold still`);
           const vec = await captureSingleQualityEmbedding();
           vectors.push(vec);
           if (i < samples - 1) await sleep(delayMs);
@@ -1209,7 +1220,7 @@
           throw new Error('No enrolled personnel found in cloud directory.');
         }
 
-        const probe = await captureMedianEmbedding(3, 150);
+        const probe = await captureMedianEmbedding(5, 220);
         const matchResult = findBestMatchWithRunnerUpGuard(probe);
 
         if (!matchResult.match) {
@@ -1269,7 +1280,7 @@
       setStatusBadge('active');
 
       try {
-        const newVector = await captureMedianEmbedding(3, 160);
+        const newVector = await captureMedianEmbedding(5, 220);
 
         const { data: existingRows, error: fetchErr } = await supabaseClient
           .from('enrolled_personnel')
