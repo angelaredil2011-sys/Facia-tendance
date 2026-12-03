@@ -421,6 +421,10 @@
       return (record?.full_name || record?.name || 'Unknown').trim();
     }
 
+    function getLogEventLabel(row) {
+      return row?.action_type || row?.event_type || 'Check-In';
+    }
+
     function say(msg, mode = '') {
       banner.textContent = msg;
       banner.className = 'absolute bottom-0 inset-x-0 z-20 py-2.5 px-4 text-center text-xs sm:text-sm font-semibold backdrop-blur-md border-t border-white/10 transition-colors duration-300 ';
@@ -1075,7 +1079,7 @@
 
       const { data, error } = await supabaseClient
         .from('attendance_logs')
-        .select('id, name, full_name, id_number, event_type, shift, similarity, distance, created_at')
+        .select('*')
         .order('created_at', { ascending: false })
         .limit(30);
 
@@ -1091,11 +1095,12 @@
 
       logsEl.innerHTML = data.map(row => {
         const displayName = getPersonDisplayName(row);
+        const eventLabel = getLogEventLabel(row);
         const dt = row.created_at ? new Date(row.created_at) : null;
         const timeStr = dt
           ? dt.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
           : '';
-        const badgeColor = row.event_type === 'Check-In'
+        const badgeColor = eventLabel === 'Check-In'
           ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
           : 'bg-blue-500/15 text-blue-300 border-blue-500/30';
         const simLabel = row.similarity != null
@@ -1113,7 +1118,7 @@
             </div>
             <div class="text-right shrink-0">
               <span class="inline-block px-2 py-0.5 rounded border text-[10px] font-semibold ${badgeColor}">
-                ${escapeHtml(row.event_type)}
+                ${escapeHtml(eventLabel)}
               </span>
               <p class="text-[10px] text-[#64748b] font-mono mt-0.5">${timeStr}</p>
             </div>
@@ -1240,6 +1245,7 @@
             name: displayName,
             full_name: displayName,
             id_number: matchResult.user.id_number,
+            action_type: eventType,
             event_type: eventType,
             shift,
             similarity: matchResult.similarity,
