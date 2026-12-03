@@ -387,6 +387,8 @@
 
     const MAX_SAMPLES_PER_USER = 4;
     const RUNNER_UP_MARGIN = 0.06;
+    const SCAN_COOLDOWN_MS = 3000;
+    const DUPLICATE_LOG_COOLDOWN_MS = 15000;
 
     let isTerminalUnlocked = false;
     let isAdminAuthenticated = false;
@@ -398,8 +400,11 @@
     let showMesh = true;
     let faceApiReady = false;
     let isScanningBusy = false;
+    let scanCooldownUntil = 0;
+    let scanCooldownTimer = null;
     let trackingTimer = null;
     let enrolledUsers = [];
+    const recentAttendanceMap = new Map();
 
     const MODEL_URLS = [
       'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/model',
@@ -429,6 +434,10 @@
       if (row?.similarity_score != null) return row.similarity_score;
       if (row?.similarity != null) return row.similarity;
       return null;
+    }
+
+    function getLogTimeValue(row) {
+      return row?.created_at || row?.timestamp || null;
     }
 
     function say(msg, mode = '') {
@@ -917,7 +926,7 @@
       return l2NormalizeVec(Array.from(result.descriptor));
     }
 
-    async function captureMedianEmbedding(samples = 3, delayMs = 160) {
+    async function captureMedianEmbedding(samples = 3, delayMs = 150) {
       stopBackgroundTracking();
       try {
         const vectors = [];
@@ -1086,7 +1095,7 @@
       const { data, error } = await supabaseClient
         .from('attendance_logs')
         .select('*')
-        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
         .limit(30);
 
       if (error) {
@@ -1103,8 +1112,9 @@
         const displayName = getPersonDisplayName(row);
         const eventLabel = getLogEventLabel(row);
         const simVal = getLogSimilarity(row);
-        const dt = row.created_at ? new Date(row.created_at) : null;
-        const timeStr = dt
+        const rawTime = getLogTimeValue(row);
+        const dt = rawTime ? new Date(rawTime) : null;
+        const timeStr = (dt && !Number.isNaN(dt.getTime()))
           ? dt.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
           : '';
         const badgeColor = eventLabel === 'Check-In'
@@ -1134,10 +1144,48 @@
       }).join('');
     }
 
+    function clearScanCooldownTimer() {
+      if (scanCooldownTimer) {
+        clearInterval(scanCooldownTimer);
+        scanCooldownTimer = null;
+      }
+      scanCooldownUntil = 0;
+    }
+
     function setActionButtonsEnabled(enabled) {
-      $('btn-checkin').disabled = !enabled;
-      $('btn-checkout').disabled = !enabled;
-      $('btn-enroll').disabled = !enabled;
+      const coolingDown = Date.now() < scanCooldownUntil;
+      const allow = Boolean(enabled) && !isScanningBusy && !coolingDown;
+      $('btn-checkin').disabled = !allow;
+      $('btn-checkout').disabled = !allow;
+      $('btn-enroll').disabled = !allow;
+    }
+
+    function startScanCooldown(ms = SCAN_COOLDOWN_MS) {
+      if (scanCooldownTimer) {
+        clearInterval(scanCooldownTimer);
+        scanCooldownTimer = null;
+      }
+      scanCooldownUntil = Date.now() + ms;
+      setActionButtonsEnabled(false);
+
+      const tick = () => {
+        const remainingMs = scanCooldownUntil - Date.now();
+        if (remainingMs <= 0) {
+          clearInterval(scanCooldownTimer);
+          scanCooldownTimer = null;
+          scanCooldownUntil = 0;
+          if (isCameraActive && !isScanningBusy) {
+            setActionButtonsEnabled(true);
+            setTelemetry('scan', 'SEARCHING FACE…');
+          }
+          return;
+        }
+        const secLeft = Math.ceil(remainingMs / 1000);
+        setTelemetry('scan', `COOLDOWN ${secLeft}S`);
+      };
+
+      tick();
+      scanCooldownTimer = setInterval(tick, 250);
     }
 
     /* =========================================================================
@@ -1164,6 +1212,7 @@
     async function startCamera() {
       if (isCameraActive) return;
       try {
+        clearScanCooldownTimer();
         setTelemetry('scan', 'INITIALIZING CAMERA…');
         setStatusBadge('active');
         say('Requesting front camera access…');
@@ -1192,6 +1241,7 @@
 
     function stopCamera() {
       stopBackgroundTracking();
+      clearScanCooldownTimer();
       if (mediaStream) {
         mediaStream.getTracks().forEach(t => t.stop());
         mediaStream = null;
@@ -1225,7 +1275,7 @@
        ATTENDANCE CHECK-IN / CHECK-OUT & MULTI-SAMPLE ENROLLMENT
        ========================================================================= */
     async function handleAttendance(eventType) {
-      if (isScanningBusy || !isCameraActive) return;
+      if (isScanningBusy || !isCameraActive || Date.now() < scanCooldownUntil) return;
       isScanningBusy = true;
       setActionButtonsEnabled(false);
       setStatusBadge('active');
@@ -1245,7 +1295,16 @@
 
         const displayName = getPersonDisplayName(matchResult.user);
         const shift = $('verify-shift').value;
-        const timestamp = new Date().toISOString();
+        const dedupeKey = `${matchResult.user.id_number}:${eventType}:${shift}`;
+        const lastLoggedAt = recentAttendanceMap.get(dedupeKey) || 0;
+        const nowMs = Date.now();
+
+        if (nowMs - lastLoggedAt < DUPLICATE_LOG_COOLDOWN_MS) {
+          const waitSec = Math.ceil((DUPLICATE_LOG_COOLDOWN_MS - (nowMs - lastLoggedAt)) / 1000);
+          throw new Error(`${eventType} already logged for ${displayName} (${waitSec}s cooldown).`);
+        }
+
+        const isoNow = new Date(nowMs).toISOString();
 
         if (supabaseClient) {
           const { error } = await supabaseClient.from('attendance_logs').insert({
@@ -1258,9 +1317,11 @@
             similarity_score: matchResult.similarity,
             similarity: matchResult.similarity,
             distance: Number(matchResult.distance.toFixed(4)),
-            created_at: timestamp
+            timestamp: isoNow,
+            created_at: isoNow
           });
           if (error) throw error;
+          recentAttendanceMap.set(dedupeKey, nowMs);
           await refreshLogs();
         }
 
@@ -1273,7 +1334,9 @@
         say(err.message || `${eventType} failed.`, 'bad');
       } finally {
         isScanningBusy = false;
-        if (isCameraActive) setActionButtonsEnabled(true);
+        if (isCameraActive) {
+          startScanCooldown(SCAN_COOLDOWN_MS);
+        }
       }
     }
 
@@ -1281,7 +1344,7 @@
     $('btn-checkout').onclick = () => handleAttendance('Check-Out');
 
     $('btn-enroll').onclick = async () => {
-      if (isScanningBusy || !isCameraActive) return;
+      if (isScanningBusy || !isCameraActive || Date.now() < scanCooldownUntil) return;
       const fullName = $('enroll-name').value.trim();
       const idNumber = $('enroll-id').value.trim();
       const defaultShift = $('enroll-shift').value;
@@ -1300,7 +1363,7 @@
       setStatusBadge('active');
 
       try {
-        const newVector = await captureMedianEmbedding(3, 160);
+        const newVector = await captureMedianEmbedding(3, 150);
 
         const { data: existingRows, error: fetchErr } = await supabaseClient
           .from('enrolled_personnel')
@@ -1356,7 +1419,9 @@
         say(err.message || 'Enrollment failed.', 'bad');
       } finally {
         isScanningBusy = false;
-        if (isCameraActive) setActionButtonsEnabled(true);
+        if (isCameraActive) {
+          startScanCooldown(SCAN_COOLDOWN_MS);
+        }
       }
     };
 
